@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Xiaomi Pad 7S Pro 12.5 (violin / O81A / XRING O1) board device tree for UniXNU macOS 27.3.
+ *
+ * Verified against:
+ *   - Shared XRING O1 SoC DTSI: UniXNU-xring-o1-common (dts/xring-o1.dtsi)
+ *   - Project Silicium violinPkg (violin.dsc, MemoryMapLib.c, XrDsdt-full.asl)
+ *   - O1-WoA-Drivers (display_kmdod_violin, battery/o1batt_core.h, pogo_keyboard_violin)
+ */
+
+/dts-v1/;
+/include/ "xring-o1.dtsi"
+
+/ {
+    model = "XiaoMi Xring_o1 O81A PAD";
+    compatible = "XiaoMi,Xring_o1-o81a-pad", "XiaoMi,Franklin1-o81a-pad", "xring,o1";
+
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "mediatek,mt6639-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <3200000>;
+        status = "okay";
+    };
+
+    /*
+     * Default 12 GiB Bank 1 layout matching violinPkg MemoryMapLib.c (0x100000000..0x2FFFFE000).
+     * Mu-violin-v84-oled-macos.img (O1DynamicRam) + DarwinBoot DarwinDynamicHighWindowSize
+     * dynamically sizes Bank 1 at boot for 8 GiB, 12 GiB, and 16 GiB RAM SKUs.
+     */
+    memory@100000000 {
+        device_type = "memory";
+        reg = <0x1 0x0 0x1 0xFFFFE000>;
+    };
+};
+
+/*
+ * XRING O1 3-cluster AMP topology for XNU Edge Scheduler (HAS_MCORE=1, MAX_CPU_CLUSTERS=3):
+ *   - E (Efficiency): cpu0..cpu1 (2x Cortex-A520) + cpu2..cpu3 (2x Cortex-A725L)
+ *   - M (Performance): cpu4..cpu7 (4x Cortex-A725H)
+ *   - P (Super):       cpu8..cpu9 (2x Cortex-X925)
+ */
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
+&cpu7 { unixnu,cluster-type = "M"; };
+&cpu8 { unixnu,cluster-type = "P"; };
+&cpu9 { unixnu,cluster-type = "P"; };
+
+/* XRING O1 UFS 4.0/4.1 controller (dwc_ufs@e1a40000) */
+&ufs {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/* Non-secure PERI_CRG, all 6 DW APB GPIO banks, SPMI & PERI_IOM */
+&peri_crg { status = "okay"; };
+&gpio0 { status = "okay"; };
+&gpio1 { status = "okay"; };
+&gpio2 { status = "okay"; };
+&gpio3 { status = "okay"; };
+&gpio4 { status = "okay"; };
+&gpio5 { status = "okay"; };
+&spmi { status = "okay"; };
+&peri_iom { status = "okay"; };
+
+/* USB-C DWC3 + ComboPHY + PTN3222 (I2C12 @ 0x4F); OTG_EN = GPIO7[14] (PAD_GPIO_229) */
+&i2c12 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&hss1_crg { status = "okay"; };
+&lpis_actrl { status = "okay"; };
+&usb_sctrl { status = "okay"; };
+&usb_combophy_apb { status = "okay"; };
+&usb_combophy_tca { status = "okay"; };
+
+&dwc3 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+/*
+ * Board I2C buses verified on violin (O81A):
+ *   - I2C3  : KTZ8866A LCD backlight driver A @ 0x11 (read-only telemetry in Boot 1)
+ *   - I2C6  : SC6601A sub-PMIC @ 0x61 (read-only) + SC660X TCPC @ 0x62
+ *   - I2C9  : bq27z561 fuel gauge slave @ 0x55 (dual-parallel 10610mAh, read-only)
+ *   - I2C11 : KTZ8866A LCD backlight driver B @ 0x11 (read-only telemetry in Boot 1)
+ *   - I2C20 : bq27z561 fuel gauge master @ 0x55 (read-only)
+ * Note: I2C10 (Nanosic Pogo keyboard) & SPI9 (Novatek NT36536) left inactive in Boot 1.
+ */
+&i2c6 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c9 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
+
+&i2c20 {
+    status = "okay";
+    /delete-property/ interrupts;
+};
