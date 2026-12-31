@@ -77,6 +77,13 @@
 
 ---
 
+## 发布与一键部署工具规范（维护者必读）
+
+本仓库发布 GitHub Release 适配包（`O1-macOSPack-violin-27.3_26C5035r-v<版本>.zip`）并接入 **O1 多系统一键部署工具** 时，请严格遵守：
+- **[`docs/O1_MACOSPACK_SPEC.md`](docs/O1_MACOSPACK_SPEC.md)**：涵盖零闭源合规红线、`o1_macospack_v1` 目录与 `manifest.json` 模板、`unixnu.toml` 动态 LBA 模板、`o1_oobe_user_seed_v1` 首启用户建号与 FAT32 簇清零擦除协议、`SHNGDATA v1` 升级不覆写保护、`o1_esp_sync_v1` 跨系统固件同步协议，以及 `jinghu v1.0.4` 通用 GPU/AKS 修复同步指引。
+
+---
+
 ## 开源协议
 
 本项目采用 **[BSD-2-Clause-Patent](LICENSE)** 协议开源。
