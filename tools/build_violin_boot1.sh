@@ -8,7 +8,27 @@ UNIXNU="/home/ayyy/jinghu_macos/UniXNU"
 JINGHU_OUT="$UNIXNU/out/jinghu/macos-27.3-26C5035r"
 VIOLIN_OUT="$UNIXNU/out/violin/macos-27.3-26C5035r"
 TREE="$VIOLIN_OUT/violin_macos/tree"
+# A prepared Boot 1 tree can stop at the unstripped kernel without using the
+# workstation-specific storage, prelink and staging paths below.
+touch_relink=false
+if [[ $# -gt 0 ]]; then
+    [[ $1 == --touch-relink && $# == 2 ]] || { echo "Usage: $0 --touch-relink TREE" >&2; exit 2; }
+    TREE=$(cd -- "$2" && pwd)
+    touch_relink=true
+fi
 OBJ="$TREE/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
+if $touch_relink || [[ -v NT36536_FW ]]; then
+    : "${NT36536_FW:?set the local O81A TM00 firmware path}"
+    : "${SHENG:?set the UniXNU-sheng checkout}"
+    : "${COMMON:?set the UniXNU-xring-o1-common checkout}"
+    device=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+    [[ -f "$NT36536_FW" ]] || { echo "Missing O81A TM00 firmware" >&2; exit 2; }
+    [[ -d "$SHENG" && -d "$COMMON" ]] || { echo "Missing SHENG or COMMON checkout" >&2; exit 2; }
+fi
+if $touch_relink && [[ ! -d "$OBJ" || ! -f "$TREE/build/violin-source-storage/libViolinSourceStorage.a" ]]; then
+    echo "Expected a prepared violin Boot 1 tree with its storage library" >&2
+    exit 2
+fi
 
 echo "=== [0/6] Ensuring isolated violin XNU object tree (NEVER touches out/jinghu or out/dijun) ==="
 if [ ! -d "$OBJ" ]; then
@@ -38,16 +58,23 @@ PY
 fi
 
 echo "=== [1/6] Building violin libNativeLegacyDisplay.late.a (Video-mode LCD + MT6639 + GPIO7[14] USB + RO Dual-Parallel Batt) ==="
-python3 /mnt/f/WOA/violin_macos/scripts/build_violin_legacy_display.py --tree "$TREE"
+if [[ -n "${NT36536_FW:-}" ]]; then
+    python3 "$device/tools/build_violin_legacy_display.py" --tree "$TREE" --device "$device" \
+        --sheng "$SHENG" --common "$COMMON" --nt36536-fw "$NT36536_FW"
+else
+    python3 /mnt/f/WOA/violin_macos/scripts/build_violin_legacy_display.py --tree "$TREE"
+fi
 
-echo "=== [2/6] Building violin libViolinSourceStorage.a (Video-mode LCD FB=0x29BFF000 + XringUfs + Mali CSF) ==="
-python3 /mnt/f/WOA/violin_macos/scripts/build_violin_source_storage.py --tree "$TREE"
+if ! $touch_relink; then
+    echo "=== [2/6] Building violin libViolinSourceStorage.a (Video-mode LCD FB=0x29BFF000 + XringUfs + Mali CSF) ==="
+    python3 /mnt/f/WOA/violin_macos/scripts/build_violin_source_storage.py --tree "$TREE"
+fi
 
 echo "=== [3/6] Relinking violin XNU mach.development.bcm2837.unstripped ==="
-python3 - << 'PY'
-import shlex, subprocess
+python3 - "$OBJ" "$TREE" << 'PY'
+import os, shlex, subprocess, sys
 from pathlib import Path
-obj = Path("/home/ayyy/jinghu_macos/UniXNU/out/violin/macos-27.3-26C5035r/violin_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837")
+obj, tree = map(Path, sys.argv[1:])
 linkdir = obj / "mach.development.bcm2837.link"
 ldflags_txt = (obj / ".LDFLAGS").read_bytes().replace(b"\x00", b" ").decode().replace(
     "/out/jinghu/macos-27.3-26C5035r/jinghu_macos/",
@@ -55,6 +82,17 @@ ldflags_txt = (obj / ".LDFLAGS").read_bytes().replace(b"\x00", b" ").decode().re
 )
 ldflags = shlex.split(ldflags_txt)
 archives = shlex.split((linkdir / "mach.development.bcm2837.linkarchives").read_text())
+if os.environ.get("NT36536_FW"):
+    display = tree / "build/native-legacy-display/libNativeLegacyDisplay.late.a"
+    storage = tree / "build/violin-source-storage/libViolinSourceStorage.a"
+    for lib in (display, storage):
+        entries = [a for a in archives if a.endswith(lib.name)]
+        if entries != [f"-Wl,-force_load,{lib}"]:
+            raise SystemExit(f"Expected one force_load entry for {lib}, got {entries}")
+    members = subprocess.check_output(["xcrun", "ar", "t", display], text=True).splitlines()
+    for member in ("NativeHidInput.late.o", "ViolinTouchDriver.o", "Nvt36536FwBlob.o"):
+        if members.count(member) != 1:
+            raise SystemExit(f"Expected one {member} in {display}")
 cmd = [
     ldflags[0],
     "-target", "arm64e-apple-ios27.0.0",
@@ -66,6 +104,8 @@ cmd = [
 subprocess.check_call(cmd, cwd=obj)
 print("Relinked violin mach.development.bcm2837.unstripped cleanly!")
 PY
+
+if $touch_relink; then exit 0; fi
 
 echo "=== [4/6] Sealing unstripped & running unixnu prelink (violin) ==="
 python3 "$UNIXNU/scripts/seal-source-crypto-kernel.py" "$OBJ/mach.development.bcm2837.unstripped"

@@ -25,7 +25,7 @@
 | **MT6639 Wi-Fi 7 & 蓝牙 (`UART3 4Mbps`)** | `drivers/JinghuWifi/`, `drivers/JinghuBt/` | ✅ PCIe1 Wi-Fi 7 + UART3 蓝牙 |
 | **物理按键 / 双并电池只读遥测 / NPU 遥测** | `drivers/ViolinPower/` | ✅ 只读安全遥测（严禁误写电荷泵） |
 | **USB-C Host (xHCI)** | `drivers/ViolinUsb/JinghuUsbXhci.cpp` | 🚧 联调中（GPIO7[14] 供电使能 + 诊断补丁待真机合入） |
-| **触控（Novatek NT36536）** | `drivers/ViolinPower/NativeHidInput.cpp`, `drivers/ViolinStubs/ViolinBoardStubs.cpp` | 🚧 **共创重点**：`touch=0` 占位，欢迎合入 NT36536 → macOS HID 驱动 |
+| **触控（Novatek NT36536）** | [ViolinTouch](drivers/ViolinTouch/README.md) · NativeHidInput | 🚧 实验性可选构建，单指点按与拖动、双指滚动。默认 `touch=0` |
 | **音频 / 侧边指纹 / 摄像头 / Pogo** | `drivers/ViolinStubs/ViolinBoardStubs.cpp` | 🚧 占位中（按 `violin` 实机 DTS 逐步补齐） |
 
 ---
@@ -59,11 +59,8 @@
    python3 tools/build_violin_adt.py
    ```
 
-### 3. 接入 Novatek NT36536 触摸与 USB 诊断补丁的推荐位置
-- **NT36536 触摸驱动**：
-  - 在 `drivers/ViolinTouch/` 新增驱动源码（参考 [UniXNU-dijun `DijunSynapticsTouch.cpp`](https://github.com/ayyy7128/UniXNU-dijun/blob/main/drivers/DijunTouch/DijunSynapticsTouch.cpp) 的 `NativeHidInput` 对接方式）；
-  - 在 `tools/build_violin_legacy_display.py` 中将其编入 `libNativeLegacyDisplay.late.a`，并移除 `drivers/ViolinStubs/ViolinBoardStubs.cpp` 里对应的触摸弱/空桩符号；
-  - `unixnu.toml` 中将 `touch=0` 切为 `touch-hid=1 touch=1`。
+### 3. 可选 NT36536 触摸与 USB 诊断
+- **NT36536 触摸驱动**（O81A / 26C5035r）：自备 TM00 v17 固件。导出 `NT36536_FW`、`SHENG`、`COMMON` 后，原一键入口会选用本仓触摸构建。已有 Boot 1 树推荐运行 `bash tools/build_violin_boot1.sh --touch-relink "$TREE"`，止于重链。只编库可在第 1 步追加 `--nt36536-fw "$NT36536_FW" --sheng "$SHENG" --common "$COMMON"`。新内核需将 `touch=0` 替换为 `touch=1 touch-hid=1`。详见[依赖、测试和回退](drivers/ViolinTouch/README.md)。
 - **USB 诊断补丁**：
   - 直接修改 `drivers/ViolinUsb/JinghuUsbXhci.cpp` 并重跑 `tools/build_violin_boot1.sh`。
 
@@ -86,4 +83,4 @@
 
 ## 开源协议
 
-本项目采用 **[BSD-2-Clause-Patent](LICENSE)** 协议开源。
+本项目采用 **[BSD-2-Clause-Patent](LICENSE)** 协议开源。触摸驱动中另有 Apache-2.0 和 MIT 文件，详见[来源与许可](drivers/ViolinTouch/README.md#来源与许可)。

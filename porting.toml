@@ -17,7 +17,7 @@ procedure = ["Apply patches/upstream/*.patch and patches/xnu/*.patch.", "Select 
 findings = ["Isolated violin XNU build links cleanly without any cross-board OLED/touch/audio contamination from jinghu or dijun."]
 completion = ["Board definition, DTS, defconfig, XNU patches, and Boot 1 kernel.macho + ADT build cleanly on Linux/WSL2."]
 limits = ["Initial Boot 1 baseline; touch, audio, and USB-C Host bring-up are under active collaborative hardware testing."]
-next_action = ["Integrate Novatek NT36536 touch HID driver and USB-C xHCI diagnostics from on-device testing."]
+next_action = ["Validate the optional NT36536 HID build on O81A and USB-C xHCI diagnostics on device."]
 
 [[area.evidence]]
 kind = "host"
@@ -130,14 +130,14 @@ result = "Compiled ViolinDisplayPerf and verified VIOLIN_DPU / VIOLIN_BL markers
 id = "input"
 status = "implemented"
 components = []
-paths = ["drivers/ViolinPower/NativeHidInput.cpp", "drivers/ViolinPower/ViolinButtons.cpp", "drivers/ViolinStubs/ViolinBoardStubs.cpp"]
-inputs = ["SPMI physical buttons, NativeHidInput bridge, and Novatek NT36536 touch controller (collaborative bring-up)."]
-configuration = ["offline-key-events=1 offline-hid-input=1 offline-hid-home=1 touch=0 (Boot 1 safe default until NT36536 driver lands)."]
-procedure = ["Keep touch stubbed cleanly in ViolinBoardStubs.cpp while integrating NT36536 SPI/HID driver."]
-findings = ["NativeHidInput and SPMI button driver compile and link cleanly with 26C5035r IOHIDFamily PAC audit."]
-completion = ["NativeHidInput bridge and SPMI buttons ready; NT36536 touch integration in progress."]
-limits = ["Touchscreen input is disabled in Boot 1 until NT36536 driver is merged and tested on device."]
-next_action = ["Merge collaborative Novatek NT36536 touch driver and enable touch-hid=1 touch=1."]
+paths = ["drivers/ViolinPower/NativeHidInput.cpp", "drivers/ViolinPower/ViolinButtons.cpp", "drivers/ViolinStubs/ViolinBoardStubs.cpp", "drivers/ViolinTouch/ViolinTouchDriver.cpp"]
+inputs = ["SPMI buttons and NativeHidInput. Optional O81A NT36536 SPI9 controller, local TM00 v17 firmware and XringSpi headers."]
+configuration = ["Boot 1: offline-key-events=1 offline-hid-input=1 offline-hid-home=1 touch=0. With --nt36536-fw, replace touch=0 with touch=1 touch-hid=1."]
+procedure = ["Follow drivers/ViolinTouch/README.md for the display archive build, host regression and rollback."]
+findings = ["The Boot 1 button path is retained. The opt-in touch service emits absolute mouse and relative wheel reports."]
+completion = ["The synthetic frame test covers filtering, tap, drag, scroll and release."]
+limits = ["Experimental on O81A only. Earlier integrated device results do not qualify this standalone build."]
+next_action = ["Verify a full 26C5035r build, panel corners, idle drift, release and resume on hardware."]
 
 [[area.evidence]]
 kind = "host"

@@ -12,6 +12,12 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#ifdef VIOLIN_NT36536
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOLocks.h>
+#include "ViolinXnu.hpp"
+static_assert(sizeof(IOHIDDevice) == 208 && kIOHIDReportTypeInput == 0, "26C5035r IOHID contract");
+#endif
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -28,10 +34,13 @@
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
+#ifndef VIOLIN_NT36536
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 extern "C" void native_stylus_set_sink(void (*)(void *), void *) __attribute__((weak_import));
+#endif
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
+#ifndef VIOLIN_NT36536
 // Optional touch & stylus digitizers fed by JinghuGoodixTouch.cpp with seqlocks.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -40,6 +49,7 @@ extern volatile uint32_t native_stylus_seq, native_stylus_hid_reports;
 extern volatile uint32_t native_stylus_flags, native_stylus_x, native_stylus_y, native_stylus_pressure;
 extern volatile int32_t  native_stylus_tilt_x, native_stylus_tilt_y;
 }
+#endif
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
 // bit 1 Power, bit 2 Volume Increment, bit 3 Volume Decrement. Report 1 is an
@@ -110,6 +120,12 @@ static const unsigned char stylusDescriptor[]={
         0x75,0x10,   //     Report Size (16)
         0x95,0x02,   //     Report Count (2)
         0x81,0x02,   //     Input (Data,Var,Abs)
+#ifdef VIOLIN_NT36536
+        0x85,0x06,   //     Report ID (6), keep the existing six-byte ID 4 intact
+        0x09,0x38,   //     Generic Desktop / Wheel
+        0x15,0x81,0x25,0x7f, // Logical range -127..127
+        0x75,0x08,0x95,0x01,0x81,0x06, // One signed relative axis
+#endif
       0xc0,          //   End Collection
     0xc0             // End Collection
 };
@@ -136,6 +152,20 @@ static const unsigned char pogoDescriptor[]={
     0xc0
 };
 static class NativeHidInput *volatile gPogoHidInstance = nullptr;
+#ifdef VIOLIN_NT36536
+// The SPI worker lives for the boot. Only signal its current consumer;
+// HID delivery and the release timer both run on the same work loop.
+static IOLock *touchSignalLock;
+static IOInterruptEventSource *touchSignal;
+extern "C" void violin_touch_input_ready(void)
+{
+    IOLock *guard = __atomic_load_n(&touchSignalLock, __ATOMIC_ACQUIRE);
+    if (!guard) return;
+    IOLockLock(guard);
+    if (touchSignal) touchSignal->interruptOccurred(nullptr, nullptr, 0);
+    IOLockUnlock(guard);
+}
+#else
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
 // type from that bit alone (_UIEventHIDTouchEdgeTypeForHIDEvent: 0x800/0x1000/0x2000/0x40000 -> 1..4), and every screen-edge
@@ -316,12 +346,21 @@ static void install(IORegistryEntry *driver) {
 #endif
 #endif
 }  // namespace edge
+#endif
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
     IOTimerEventSource *timer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
+#ifdef VIOLIN_NT36536
+    // Only the split touch instance consumes the mailbox.
+    IOInterruptEventSource *touchWake = nullptr;
+    bool multi = false;
+    bool touchOnly = false;
+    violin::Reports reports;
+    bool reportFailureLogged = false;
+#else
     bool touchEnabled=false;
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
@@ -339,11 +378,16 @@ class NativeHidInput : public IOHIDDevice {
         }
         return true;
     }
+#endif
     bool powerKeyOnly=false;
+#ifndef VIOLIN_NT36536
     bool stylusOnly=false;
+#endif
     bool pogoOnly=false;
     bool eventDriverFound=false;
+#ifndef VIOLIN_NT36536
     uint32_t lastStylusSeq=0;
+#endif
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         return handleReport(report,kIOHIDReportTypeInput,0);
@@ -351,6 +395,38 @@ class NativeHidInput : public IOHIDDevice {
         return handleReport(report,0,0);
 #endif
     }
+#ifdef VIOLIN_NT36536
+    void touchTick()
+    {
+        if (!eventDriverFound) {
+            if (!hasEventDriverCached()) return;
+            IOLog("[VIOLIN_TOUCH] IOHIDEventDriver matched\n");
+        }
+        reports.poll(violin_touch_box, violin_ms(), multi, [this](const uint8_t *bytes, size_t size) {
+            IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionNone);
+            IOReturn result = buf ? submitReport(buf) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(buf);
+            native_hid_input_observed(6, result);
+            if (result == kIOReturnSuccess) {
+                if (__atomic_add_fetch(&violin_touch_hid_reports, 1u, __ATOMIC_RELAXED) == 1u)
+                    IOLog("[VIOLIN_TOUCH] first HID report accepted id=%u\n", bytes[0]);
+                return true;
+            }
+            if (!reportFailureLogged) {
+                IOLog("[VIOLIN_TOUCH] handleReport error 0x%x\n", (unsigned)result);
+                reportFailureLogged = true;
+            }
+            return false;
+        });
+    }
+
+    static void touchArrived(OSObject *owner, IOInterruptEventSource *, int)
+    {
+        auto *self = static_cast<NativeHidInput *>(owner);
+        if (!self->eventDriverFound) return;
+        self->touchTick();
+    }
+#else
     uint32_t lastSeq=0;
     // Atomic mirror of whether any prevIds[] slot is currently active, checked lock-free in touchNotify.
     volatile uint32_t hasActiveSlots=0;
@@ -489,6 +565,7 @@ class NativeHidInput : public IOHIDDevice {
             native_stylus_hid_reports=native_stylus_hid_reports+1;
         }
     }
+#endif
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
     static void buttonsNotify(void *context,uint32_t mask) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
@@ -542,7 +619,9 @@ class NativeHidInput : public IOHIDDevice {
         if(!eventDriverFound) {
             IORegistryEntry *driver=eventDriver(this,4);
             eventDriverFound=driver!=nullptr;
+#ifndef VIOLIN_NT36536
             if(driver && (touchEnabled || touchOnly))edge::install(driver);
+#endif
         }
         return eventDriverFound;
     }
@@ -562,9 +641,20 @@ class NativeHidInput : public IOHIDDevice {
     }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
+#ifndef VIOLIN_NT36536
         if(self->touchRetry)self->touchSend();
+#endif
         if(self->touchOnly) {
+#ifdef VIOLIN_NT36536
+            self->touchTick();
+            // Keep the 8 ms watchdog for held contacts, retry and release.
+            const bool idle = self->touchWake && !self->reports.sent.count && !self->reports.landing.count &&
+                              __atomic_load_n(&violin_touch_box.head, __ATOMIC_ACQUIRE) ==
+                                  __atomic_load_n(&violin_touch_box.tail, __ATOMIC_RELAXED);
+            source->setTimeoutMS(self->eventDriverFound ? (idle ? 32 : 8) : 100);
+#else
             if(self->touchRetry)source->setTimeoutMS(1000);
+#endif
             return;
         }
         native_hid_live_checkpoint(self);
@@ -588,7 +678,9 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setPowerKeyOnly() {powerKeyOnly=true;}
+#ifndef VIOLIN_NT36536
     void setStylusOnly() {stylusOnly=true;}
+#endif
     void setPogoOnly() {pogoOnly=true;}
     static IOReturn pogoSubmitAction(OSObject *owner,void *arg0,void *arg1,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
@@ -605,18 +697,29 @@ public:
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {
         if (powerKeyOnly) return OSString::withCString("SPMI");
+#ifdef VIOLIN_NT36536
+        if (touchOnly) return OSString::withCString("Virtual");
+#else
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (stylusOnly || touchOnly) return OSString::withCString("Virtual");
 #endif
         if (stylusOnly) return OSString::withCString("SPI");
+#endif
         if (pogoOnly) return OSString::withCString("I2C");
         return OSString::withCString(touchOnly?"SPI":"Virtual");
     }
     OSString *newProductString() const override {
         if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
+#ifndef VIOLIN_NT36536
         if (stylusOnly) return OSString::withCString("Xiaomi Focus Pen Digitizer");
+#endif
         if (pogoOnly) return OSString::withCString("Xiaomi Pad Keyboard Cover (WN8030)");
+#ifdef VIOLIN_NT36536
+        if (touchOnly) return OSString::withCString(multi ? "Violin NT36536 Touch" : "Violin NT36536 Pointer");
+        return OSString::withCString("Offline HID input probe");
+#else
         return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
+#endif
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
@@ -624,7 +727,11 @@ public:
             *out = IOBufferMemoryDescriptor::withBytes(powerKeyDescriptor,sizeof powerKeyDescriptor,kIODirectionNone);
             return *out ? kIOReturnSuccess : kIOReturnNoMemory;
         }
+#ifdef VIOLIN_NT36536
+        if (touchOnly && !multi) {
+#else
         if (stylusOnly) {
+#endif
             *out = IOBufferMemoryDescriptor::withBytes(stylusDescriptor,sizeof stylusDescriptor,kIODirectionNone);
             return *out ? kIOReturnSuccess : kIOReturnNoMemory;
         }
@@ -637,9 +744,11 @@ public:
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
+#ifndef VIOLIN_NT36536
             // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
             // and user client attach on hardware); the separate digitizer device is the opt-in touch-split.
             if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
+#endif
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -690,6 +799,7 @@ public:
             if (&native_buttons_set_sink) native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
             return true;
         }
+#ifndef VIOLIN_NT36536
         if (stylusOnly) {
             setProperty("Built-In",true);
             setProperty("DisplayIntegrated",true);
@@ -704,6 +814,7 @@ public:
             if (&native_stylus_set_sink) native_stylus_set_sink(&NativeHidInput::stylusNotify,this);
             return true;
         }
+#endif
         if (pogoOnly) {
             setProperty("PrimaryUsagePage",(unsigned long long)0x01,32);
             setProperty("PrimaryUsage",(unsigned long long)0x06,32);
@@ -713,6 +824,23 @@ public:
             __atomic_store_n(&gPogoHidInstance, this, __ATOMIC_RELEASE);
             return true;
         }
+#ifdef VIOLIN_NT36536
+        if (touchOnly) {
+            if (!violin_touch_allowed()) return false;
+            unsigned mode = 0;
+            PE_parse_boot_argn("violin-multi", &mode, sizeof(mode));
+            multi = mode == 1;
+            unsigned scroll = 1;
+            PE_parse_boot_argn("violin-scroll", &scroll, sizeof(scroll));
+            reports.scrollEnabled = !multi && scroll == 1;
+            if (!setProperty("PrimaryUsagePage", (unsigned long long)(multi ? 13 : 1), 32) ||
+                !setProperty("PrimaryUsage", (unsigned long long)(multi ? 4 : 2), 32) ||
+                !setProperty("Built-In", true) || !setProperty("DisplayIntegrated", true))
+                return false;
+            if (multi && !setProperty("DigitizerCollectionDispatch", true)) return false;
+            publishContainerID();
+        }
+#else
         unsigned touch=0, split=0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         split=1;
@@ -733,11 +861,33 @@ public:
         // read up the service plane as from a USB device); the built-in display publishes that ID in its EDID (NativeLegacyDisplay.cpp).
         if(touchOnly||touchEnabled)publishContainerID();
 #endif
+#endif
         if(!IOHIDDevice::start(provider))return false;
         timer=IOTimerEventSource::timerEventSource(this,tick);
         if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
             OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
         }
+#ifdef VIOLIN_NT36536
+        if (touchOnly) {
+            if (!violin_touch_start()) {
+                inputLoop->removeEventSource(timer);
+                OSSafeReleaseNULL(timer);
+                IOHIDDevice::stop(provider);
+                return false;
+            }
+            if (!touchSignalLock) __atomic_store_n(&touchSignalLock, IOLockAlloc(), __ATOMIC_RELEASE);
+            if (touchSignalLock) touchWake = IOInterruptEventSource::interruptEventSource(this, touchArrived);
+            if (touchWake && inputLoop->addEventSource(touchWake) == kIOReturnSuccess) {
+                touchWake->enable();
+                IOLockLock(touchSignalLock);
+                touchSignal = touchWake;
+                IOLockUnlock(touchSignalLock);
+            } else {
+                OSSafeReleaseNULL(touchWake);
+                IOLog("[VIOLIN_TOUCH] wake unavailable, retaining timer delivery\n");
+            }
+        }
+#else
         if(touchOnly) {
             OSDictionary *matching=IOService::serviceMatching("IOHIDEventDriver");
             if(matching)touchMatching=IOService::addMatchingNotification(
@@ -767,10 +917,16 @@ public:
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
+#endif
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
+#ifdef VIOLIN_NT36536
+        if (touchOnly) IOLog("[VIOLIN_TOUCH] split HID started id=%u\n", multi ? 3u : 4u);
+        timer->setTimeoutMS(touchOnly ? 8 : 1000);
+#else
         if(!touchOnly)timer->setTimeoutMS(1000);
+#endif
         return true;
     }
     void stop(IOService *provider) override {
@@ -779,18 +935,31 @@ public:
             IOHIDDevice::stop(provider);
             return;
         }
+#ifndef VIOLIN_NT36536
         if (stylusOnly) {
             if (&native_stylus_set_sink) native_stylus_set_sink(nullptr,nullptr);
             IOHIDDevice::stop(provider);
             return;
         }
+#endif
         if (pogoOnly) {
             __atomic_store_n(&gPogoHidInstance, nullptr, __ATOMIC_RELEASE);
             IOHIDDevice::stop(provider);
             return;
         }
+#ifdef VIOLIN_NT36536
+        if (touchWake) {
+            IOLockLock(touchSignalLock);
+            if (touchSignal == touchWake) touchSignal = nullptr;
+            IOLockUnlock(touchSignalLock);
+            touchWake->disable();
+            inputLoop->removeEventSource(touchWake);
+            OSSafeReleaseNULL(touchWake);
+        }
+#else
         if(touchMatching){touchMatching->remove();touchMatching=nullptr;}
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
+#endif
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
