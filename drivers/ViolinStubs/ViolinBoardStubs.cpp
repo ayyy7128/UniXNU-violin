@@ -2,7 +2,7 @@
 /*
  * ViolinBoardStubs.cpp — Clean zero-hardware-touch stubs for Xiaomi Pad 7S Pro (violin / O81A)
  * Boot 1 one-shot bring-up:
- *   - Touch (Novatek NT36536): cleanly stubbed (ZERO Goodix, ZERO Synaptics!)
+ *   - Touch (Novatek NT36536): stubbed unless the board library selects VIOLIN_NT36536
  *   - Pogo (Nanosic WN8030 O81A): cleanly stubbed (NEVER flashes O80 FW onto O81A!)
  *   - Audio (AUD0): cleanly stubbed (ZERO CS35L45 / CS35L43 pokes!)
  *   - DP Alt-Mode, Stylus/Dock, Camera, Fingerprint: cleanly stubbed in Boot 1.
@@ -14,13 +14,14 @@
 
 extern "C" {
 
-/* Touch stubs (NT36536 deferred to Boot 2; USB-C HID mouse/keyboard active in Boot 1) */
+/* Legacy probe counters remain available in both builds. */
 volatile uint32_t jinghu_touch_stage        = 0u;
 volatile uint32_t jinghu_touch_frames       = 0u;
 volatile uint32_t jinghu_touch_contacts     = 0u;
 volatile int      jinghu_touch_error        = 0;
 volatile uint32_t jinghu_touch_sclk_khz     = 0u;
 volatile uint32_t jinghu_touch_full_frame   = 0u;
+#ifndef VIOLIN_NT36536
 volatile uint32_t native_touch_seq          = 0u;
 volatile uint32_t native_touch_count        = 0u;
 volatile uint32_t native_touch_hid_reports  = 0u;
@@ -29,6 +30,7 @@ volatile int      native_touch_ys[12]       = {};
 volatile int      native_touch_ids[12]      = {};
 void native_touch_set_sink(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }
 void native_touch_probe(void) {}
+#endif
 void jinghu_touch_probe(void) {}
 void sheng_touch_probe(void) {}
 void jinghu_touch_fod_set_mode(uint32_t) {}

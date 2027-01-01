@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build libNativeLegacyDisplay.late.a for Xiaomi Pad 7 Ultra (jinghu / XRING O1) on macOS 27.3 (26C5035r).
+Build libNativeLegacyDisplay.late.a for Xiaomi Pad 7S Pro (violin / XRING O1) on macOS 27.3 (26C5035r).
 
 Linux-native, zero-Qualcomm-bloat counterpart of UniXNU-sheng/scripts/build-gop-legacy-display-27.py:
   1. Reads reviewed macOS 27.3 (26C5035r) IOMobileFramebufferLegacy ABI fixture (legacy-display-26C5035r.json).
@@ -85,13 +85,24 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tree", type=Path, required=True)
     ap.add_argument("--sheng", type=Path, default=Path("/home/ayyy/jinghu_macos/UniXNU-sheng"))
-    ap.add_argument("--device", type=Path, default=Path("/home/ayyy/violin_macos/UniXNU-violin"))
+    ap.add_argument("--device", type=Path)
+    ap.add_argument("--common", type=Path, default=Path("/home/ayyy/jinghu_macos/UniXNU-xring-o1-common"))
+    ap.add_argument("--nt36536-fw", type=Path, metavar="FILE",
+                    help="Build experimental O81A touch with a local TM00 v17 image (default: stubs)")
     ap.add_argument("--pagesize", type=int, default=16384)
     args = ap.parse_args()
 
     ROOT = args.tree.resolve()
     SHENG = args.sheng.resolve()
-    DEVICE = args.device.resolve()
+    # An opt-in build uses the local checkout. Preserve the external Boot 1 script default.
+    default_device = Path(__file__).resolve().parents[1] if args.nt36536_fw else Path("/home/ayyy/violin_macos/UniXNU-violin")
+    DEVICE = (args.device or default_device).resolve()
+    COMMON = args.common.resolve()
+    touch_fw = args.nt36536_fw.resolve() if args.nt36536_fw else None
+    if touch_fw:
+        require(touch_fw.is_file() and touch_fw.stat().st_size == 253952 and
+                sha(touch_fw) == "3effd0693bcd0277940e1b468b98feebffc2e03501d06eb26902d9fd1831185c",
+                "--nt36536-fw requires the original O81A TM00 v17 firmware (253952 bytes)")
     OUT = ROOT / "build/native-legacy-display"
     OUT.mkdir(parents=True, exist_ok=True)
 
@@ -307,7 +318,7 @@ static_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual 
     undefined = {n for n, _, k in symbols if k == 1 and "IOMobileFramebufferLegacy" in n}
     require(undefined <= set(bindings), "Every original-class import is bound: " + ", ".join(sorted(undefined - set(bindings))))
 
-    objcopy = "/home/ayyy/llvm20/root/usr/bin/llvm-objcopy-20"
+    objcopy = os.environ.get("LLVM_OBJCOPY", "/home/ayyy/llvm20/root/usr/bin/llvm-objcopy-20")
     sdk = run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
     triple = f"arm64e-apple-ios{os.environ.get('UNIXNU_IOS_VERSION', '26.0')}"
 
@@ -501,8 +512,8 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
     ETH_OUT.mkdir(parents=True, exist_ok=True)
     eth_abi = json.loads((SHENG / f"scripts/net-ether-{BUILD}.json").read_text())
     require(eth_abi["kernelcache_sha256"] == abi["kernelcache_sha256"], "Ethernet fixture of the same collection")
-    macsdk = "/opt/unixnu-linux/CommandLineTools/SDKs/MacOSX.sdk"
-    ionet = Path("/home/ayyy/jinghu_macos/UniXNU/.cache/IONetworkingFamily-188")
+    macsdk = os.environ.get("VIOLIN_MAC_SDK", "/opt/unixnu-linux/CommandLineTools/SDKs/MacOSX.sdk")
+    ionet = Path(os.environ.get("VIOLIN_IONET", "/home/ayyy/jinghu_macos/UniXNU/.cache/IONetworkingFamily-188"))
     require((ionet / "IONetworkController.h").is_file(), f"Missing {ionet}/IONetworkController.h")
     ionet_include = ETH_OUT / "include/IOKit"
     ionet_include.mkdir(parents=True, exist_ok=True)
@@ -624,7 +635,7 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
                            AES_OUT / "SoftwareAesProbe.o", AES_OUT / "FairPlayIdentity.o"]
     print(f"AES PASS: {len(aes_used)} bindings, {aes_vt} ({len(aes_slots)} slots)")
 
-    # Build NativeHidInput (IOHIDDevice 26C5035r PAC-audited) + HidInputProbe + JinghuGoodixTouch (SPI9 Goodix 7997F)
+    # Retain the same IOHIDDevice ABI audit for both the stub and O81A input paths.
     HID_OUT = OUT / "hid"
     HID_OUT.mkdir(parents=True, exist_ok=True)
     hid_abi = json.loads((SHENG / f"scripts/hid-device-{BUILD}.json").read_text())
@@ -639,13 +650,32 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
         for h in sorted(src_dir.glob("*.h")):
             if not (dst_dir / h.name).exists():
                 shutil.copyfile(h, dst_dir / h.name)
-    hid_sdk = "/home/ayyy/jinghu_macos/out/sdk/MacOSX26.1.sdk"
+    hid_sdk = os.environ.get("VIOLIN_HID_SDK", "/home/ayyy/jinghu_macos/out/sdk/MacOSX26.1.sdk")
     hid_flags = (
         "-I", str(hid_inc),
         "-I", str(ROOT / "build/storage-abi/include"),
         "-idirafter", f"{hid_sdk}/System/Library/Frameworks/Kernel.framework/Headers",
         "-DNATIVE_HID_SOURCE_API=1",
     )
+    touch_flags = ()
+    if touch_fw:
+        touch_dir = DEVICE / "drivers/ViolinTouch"
+        spi_dir = COMMON / "drivers/XringSpi"
+        touch_flags = ("-DVIOLIN_NT36536=1",)
+        hid_flags += (*touch_flags, "-DXNU_TARGET_OS_OSX=1", "-I", str(touch_dir),
+                      "-include", str(touch_dir / "MacTarget.h"))
+        compile_cpp(touch_dir / "ViolinTouchDriver.cpp", HID_OUT / "ViolinTouchDriver.o",
+                    hid_flags + ("-I", str(spi_dir)))
+        # The local blob is linked into this build only. Do not copy it into the device tree.
+        blob = HID_OUT / "Nvt36536FwBlob.S"
+        blob.write_text(
+            ".section __TEXT,__const\n.p2align 4\n.globl _violin_nvt_fw_blob\n_violin_nvt_fw_blob:\n"
+            f".incbin {json.dumps(str(touch_fw), ensure_ascii=False)}\n"
+            "Lfw_end:\n.p2align 2\n.globl _violin_nvt_fw_size\n_violin_nvt_fw_size:\n"
+            ".long Lfw_end - _violin_nvt_fw_blob\n")
+        run(["xcrun", "clang", "-target", triple, "-isysroot", sdk, "-c", blob, "-o", blob.with_suffix(".o")])
+        extra_archive_objs += [HID_OUT / "ViolinTouchDriver.o", blob.with_suffix(".o")]
+
     compile_cpp(DEVICE / "drivers/ViolinPower/NativeHidInput.cpp", HID_OUT / "NativeHidInput.o", hid_flags)
     hid_raw = (HID_OUT / "NativeHidInput.o").read_bytes()
     hid_found = object_symbols(hid_raw)
@@ -699,7 +729,7 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
     compile_cpp(DEVICE / "drivers/ViolinDisplay/ViolinDisplayPerf.cpp", OUT / "ViolinDisplayPerf.o",
                 ("-I", str(DEVICE / "drivers/ViolinDisplay")))
     compile_cpp(DEVICE / "drivers/ViolinStubs/ViolinBoardStubs.cpp", OUT / "ViolinBoardStubs.o",
-                ("-DXNU_TARGET_OS_OSX=1",))
+                ("-DXNU_TARGET_OS_OSX=1", *touch_flags))
     extra_archive_objs += [hid_late, HID_OUT / "hid-bindings.o", HID_OUT / "hid-addresses.o",
                            HID_OUT / "HidInputProbe.o", OUT / "ViolinDisplayPerf.o", OUT / "ViolinBoardStubs.o"]
     print(f"HID+DISP+STUBS PASS: {len(hid_used)} bindings, {hid_vt} ({len(hid_slots)} slots) + ViolinDisplayPerf (Video-mode LCD, ZERO OLED DSI CRI) + ViolinBoardStubs")
@@ -707,9 +737,9 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
     # Build MT6639 Wi-Fi 7 + Bluetooth (XringPcie + XringWifiNet + JinghuBtUart + JinghuBtTty + embedded jinghu FW blobs)
     WIFI_OUT = OUT / "wifi"
     WIFI_OUT.mkdir(parents=True, exist_ok=True)
-    COMMON = Path("/home/ayyy/jinghu_macos/UniXNU-xring-o1-common")
-    O1_WIFI_DIR = Path("/mnt/f/WOA/oss_staging/O1-WoA-Drivers/drivers/wifi_mt6639")
-    FW_DIR = Path("/mnt/f/WOA/dijun_macos/firmware/mt6639")
+    woa = Path(os.environ.get("VIOLIN_WOA_DRIVERS", "/mnt/f/WOA/oss_staging/O1-WoA-Drivers/drivers"))
+    O1_WIFI_DIR = woa / "wifi_mt6639"
+    FW_DIR = Path(os.environ.get("VIOLIN_MT6639_FW", "/mnt/f/WOA/dijun_macos/firmware/mt6639"))
     patch_fw = FW_DIR / "WIFI_MT6639_PATCH_MCU_x12_dx3_1_hdr.bin"
     ram_fw = FW_DIR / "WIFI_RAM_CODE_MT6639_x12_dx3_1.bin"
     bt_fw = FW_DIR / "BT_RAM_CODE_MT6639_x12_dx3_1_hdr.bin"
@@ -762,7 +792,7 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
     VDEC_OUT = OUT / "vdec"
     VDEC_OUT.mkdir(parents=True, exist_ok=True)
     VCODEC_DIR = COMMON / "drivers/XringVcodec"
-    IRIS_KERN_DIR = Path("/home/ayyy/jinghu_macos/QcomIris_ref/kernel")
+    IRIS_KERN_DIR = Path(os.environ.get("VIOLIN_IRIS_KERNEL", "/home/ayyy/jinghu_macos/QcomIris_ref/kernel"))
     vdec_inc = (
         "-I", str(VCODEC_DIR),
         "-I", str(IRIS_KERN_DIR),
@@ -785,7 +815,7 @@ OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *)
     # Note: Tablet-only Pogo/SC9625 excluded; Audio (2x CS35L43, NEVER touch I2C0@0x43 haptic!), Camera, FP stubbed cleanly in DijunBoardStubs.cpp for Boot 1.
     PWR_OUT = OUT / "power"
     PWR_OUT.mkdir(parents=True, exist_ok=True)
-    O1_NPU_DIR = Path("/mnt/f/WOA/oss_staging/O1-WoA-Drivers/drivers/npu_hpc")
+    O1_NPU_DIR = woa / "npu_hpc"
     pwr_inc = (
         "-I", str(COMMON / "drivers/XringI2c"),
         "-I", str(COMMON / "drivers/XringBattery"),
@@ -965,9 +995,20 @@ static_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original contro
         except ValueError:
             return str(p)
 
+    touch_inputs = {}
+    if touch_fw:
+        inputs = [DEVICE / "drivers/ViolinPower/NativeHidInput.cpp",
+                  DEVICE / "drivers/ViolinStubs/ViolinBoardStubs.cpp",
+                  spi_dir / "XringSpi9Core.h", spi_dir / "XringFfaCore.h",
+                  SHENG / "package/HidInputProbe.cpp", SHENG / f"scripts/hid-device-{BUILD}.json"]
+        inputs += sorted(p for p in touch_dir.iterdir() if p.suffix in (".h", ".hpp", ".cpp", ".inc"))
+        touch_inputs = {p.name: sha(p) for p in inputs}
+        touch_inputs["nt36536-fw"] = sha(touch_fw)
+
     (OUT / "build-report.json").write_text(json.dumps(dict(
         page_size=args.pagesize,
         source_sha256={rel_name(p): sha(p) for p in sources},
+        **({"touch_sha256": touch_inputs} if touch_fw else {}),
         generated_abi_sha256=sha(OUT / "OriginalLegacyFramebufferABI.h"),
         kernelcache_sha256=abi["kernelcache_sha256"],
         compiled_object_sha256=sha(obj),
